@@ -1,6 +1,5 @@
 ---
 name: check-refs
-user_invocable: true
 description: Match references in a LaTeX paper or a Markdown reading list against academic databases, flag entries that need review, and suggest missing DOIs or URLs. Use when checking citations, a syllabus, or a reading list, or preparing a paper for submission.
 ---
 
