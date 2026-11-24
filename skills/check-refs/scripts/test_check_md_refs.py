@@ -4,6 +4,7 @@ Canned responses are trimmed from real Crossref, arXiv, OpenLibrary and publishe
 responses (November 2026). No test touches the network.
 """
 
+import http.client
 import io
 import json
 import urllib.error
@@ -199,6 +200,7 @@ CROSSREF_LIST = md(
     "(https://doi.org/10.1080/08913810608443650). In D. E. Apter (Ed.), *Ideology and"
     " Discontent*. Free Press. Reprinted in *Critical Review* 18, 1–74 (2006).",
 )
+SWIDLER_LINE = CROSSREF_LIST.splitlines()[3]
 CROSSREF_GET = {
     "10.1098/rsif.2020.0857": GALESIC,
     "10.1007/s11023-024-09709-6": HERRMANN,
@@ -364,15 +366,166 @@ def test_bot_checks_are_unverified_not_mismatches(page, host):
 
 def test_http_error_and_missing_metadata_are_unverified():
     (r,) = cmr.check(
-        cmr.parse_entries(HASE),
-        fake_get({"openreview": Page("https://openreview.net/x", 500, "")}),
+        cmr.parse_entries(RADOVANOVIC),
+        fake_get({"jmlr.org": Page("https://jmlr.org/x", 500, "")}),
     )
-    assert r.unverified == "could not fetch: HTTP 500 from https://openreview.net/x"
+    assert r.unverified == "could not fetch: HTTP 500 from https://jmlr.org/x"
     (r,) = cmr.check(
-        cmr.parse_entries(HASE),
-        fake_get({"openreview": "<html><title>Forum</title></html>"}),
+        cmr.parse_entries(RADOVANOVIC),
+        fake_get({"jmlr.org": "<html><title>JMLR</title></html>"}),
     )
     assert r.unverified == "page has no citation metadata"
+
+
+def test_paper_titled_captcha_is_not_a_bot_check():
+    springer = (
+        "<html><head><title>CAPTCHA: Using Hard AI Problems for Security | "
+        'SpringerLink</title><meta name="citation_title" content="CAPTCHA">'
+        "</head></html>"
+    )
+    assert not cmr.is_bot_check(Page("https://link.springer.com/x", 200, springer))
+    assert cmr.is_bot_check(Page("https://example.org/x", 403, CLOUDFLARE))
+
+
+# --- Routing -------------------------------------------------------------------
+
+OPENREVIEW_NOTE_V2 = json.dumps(
+    {
+        "notes": [
+            {
+                "id": "LRf19n5Ly3",
+                "forum": "LRf19n5Ly3",
+                "cdate": 1714000000000,  # 2024-04
+                "pdate": 1730000000000,  # 2024-10
+                "content": {
+                    "title": {
+                        "value": "Fundamental Problems With Model Editing: How Should"
+                        " Rational Belief Revision Work in LLMs?"
+                    },
+                    "authors": {
+                        "value": ["Peter Hase", "Thomas Hofweber", "Xiang Zhou"]
+                        + ["Elias Stengel-Eskin", "Mohit Bansal"]
+                    },
+                    "venue": {"value": "Trans. Mach. Learn. Res."},
+                },
+            }
+        ]
+    }
+)
+OPENREVIEW_NOTE_V1 = json.dumps(
+    {
+        "notes": [
+            {
+                "id": "rJl-b3RcF7",
+                "cdate": 1538000000000,  # 2018-09
+                "content": {
+                    "title": "Fundamental problems with model editing",
+                    "authors": ["Peter Hase", "Mohit Bansal", "Thomas Hofweber"],
+                },
+            }
+        ]
+    }
+)
+OPENREVIEW_API_CHALLENGE = json.dumps(
+    {
+        "name": "ChallengeRequiredError",
+        "message": "Challenge verification required",
+        "status": 403,
+        "details": {"challengeUrl": "https://openreview.net/challenge?redirect=x"},
+    }
+)
+
+
+def test_openreview_links_use_the_api():
+    get = fake_get({"api2.openreview.net": OPENREVIEW_NOTE_V2})
+    (r,) = cmr.check(cmr.parse_entries(HASE), get)
+    assert (r.source, r.kind, r.problems) == ("openreview", "ok", [])
+    assert get.calls == ["https://api2.openreview.net/notes?id=LRf19n5Ly3"]
+    # Older venues live in API 1, with unwrapped fields.
+    get = fake_get(
+        {
+            "api2.openreview.net": json.dumps({"notes": []}),
+            "api.openreview.net": OPENREVIEW_NOTE_V1,
+        }
+    )
+    line = HASE.replace("(2024)", "(2018)").replace("LRf19n5Ly3", "rJl-b3RcF7")
+    (r,) = cmr.check(cmr.parse_entries(line), get)
+    assert (r.kind, r.problems) == ("ok", [])
+
+
+def test_openreview_api_challenge_is_a_bot_check():
+    challenge = Page(
+        "https://api2.openreview.net/notes?id=x", 403, OPENREVIEW_API_CHALLENGE
+    )
+    (r,) = cmr.check(cmr.parse_entries(HASE), fake_get({"openreview": challenge}))
+    assert (
+        r.unverified
+        == "could not fetch: bot check at api2.openreview.net (check by hand)"
+    )
+
+
+@pytest.mark.parametrize(
+    "url, doi",
+    [
+        (
+            "https://www.science.org/doi/10.1126/science.aap9559",
+            "10.1126/science.aap9559",
+        ),
+        (
+            "https://dl.acm.org/doi/abs/10.1145/3442188.3445922",
+            "10.1145/3442188.3445922",
+        ),
+        (
+            "https://onlinelibrary.wiley.com/doi/epdf/10.1111/cogs.12345",
+            "10.1111/cogs.12345",
+        ),
+        (
+            "https://www.tandfonline.com/doi/full/10.1080/08913810608443650",
+            "10.1080/08913810608443650",
+        ),
+        ("https://journals.sagepub.com/doi/10.1177/0956797617", "10.1177/0956797617"),
+        (
+            "https://link.aps.org/doi/10.1103/PhysRevLett.86.3200",
+            "10.1103/PhysRevLett.86.3200",
+        ),
+        (
+            "https://link.springer.com/article/10.1007/s11023-024-09709-6",
+            "10.1007/s11023-024-09709-6",
+        ),
+        ("https://www.jstor.org/stable/2095521", "10.2307/2095521"),
+        (
+            "https://doi.org/10.1016/S0378-4371(02)01234-5",
+            "10.1016/S0378-4371(02)01234-5",
+        ),
+        ("https://www.nature.com/articles/s41586-021-03344-2", None),
+    ],
+)
+def test_doi_in_publisher_urls(url, doi):
+    assert cmr.doi_in(url) == doi
+
+
+def test_publisher_and_jstor_links_go_to_crossref():
+    line = SWIDLER_LINE.replace(
+        "https://doi.org/10.2307/2095521", "https://www.jstor.org/stable/2095521"
+    )
+    get = fake_get({"api.crossref.org/works/10.2307/2095521": SWIDLER})
+    (r,) = cmr.check(cmr.parse_entries(line), get)
+    assert (r.source, r.kind) == ("crossref", "ok")
+
+
+def test_doi_with_parentheses_is_kept_whole():
+    line = (
+        "- Barrat et al. (2004). [The architecture of complex weighted networks]"
+        "(https://doi.org/10.1016/S0378-4371(02)01234-5). *Physica A* 5, 1."
+    )
+    (e,) = cmr.parse_entries(line)
+    assert e.url == "https://doi.org/10.1016/S0378-4371(02)01234-5"
+    assert (e.title, e.venue, e.vol, e.pages) == (
+        "The architecture of complex weighted networks",
+        "Physica A",
+        "5",
+        "1",
+    )
 
 
 def test_network_failure_is_unverified():
@@ -531,21 +684,44 @@ def books_get(**extra):
     )
 
 
-def test_books_by_main_title_and_any_edition_year():
+def test_books_by_main_title_and_first_edition_year():
     get = books_get()
-    results = cmr.check(cmr.parse_entries(BOOKS), get)
-    for r in results:
+    lewis, *others = cmr.check(cmr.parse_entries(BOOKS), get)
+    assert (lewis.source, lewis.kind, lewis.problems) == ("openlibrary", "ok", [])
+    assert lewis.notes == ["source has no subtitle: 'Convention'"]
+    for r in others:
         assert (r.source, r.kind, r.problems, r.notes) == ("openlibrary", "ok", [], [])
     lewis_query = next(u for u in get.calls if "Convention" in u)
-    assert (
-        "title=Convention&author=Lewis" in lewis_query
-    )  # main title, before the colon
+    # main title, before the colon
+    assert "title=Convention&author=Lewis" in lewis_query
+
+
+def test_book_later_edition_year_is_a_note():
+    docs = ol(
+        {
+            "title": "When Prophecy Fails",
+            "author_name": ["Leon Festinger"],
+            "first_publish_year": 1956,
+            "publish_year": [1956, 1964, 2008],
+        }
+    )
+    line = "- Festinger (2008). *When Prophecy Fails*. Harper."
+    (r,) = cmr.check(cmr.parse_entries(line), fake_get({"openlibrary.org": docs}))
+    assert (r.kind, r.notes) == (
+        "ok",
+        ["2008 is a later edition; first published 1956"],
+    )
+    (r,) = cmr.check(
+        cmr.parse_entries(line.replace("2008", "1957")),
+        fake_get({"openlibrary.org": docs}),
+    )
+    assert r.problems == ["year 1957 vs source [1956]"]
 
 
 def test_book_wrong_year_and_missing_book():
     wrong = BOOKS.replace("Lewis (1969)", "Lewis (1959)")
     lewis = cmr.check(cmr.parse_entries(wrong), books_get())[0]
-    assert lewis.problems == ["year 1959 vs source [1969, 1986, 2008, 2013]"]
+    assert lewis.problems == ["year 1959 vs source [1969]"]
     line = "- Nobody (2000). *An Unknown Book*. Nowhere Press."
     (r,) = cmr.check(cmr.parse_entries(line), fake_get({"openlibrary.org": ol()}))
     assert (r.kind, r.unverified) == ("unverified", "no matching book in OpenLibrary")
@@ -564,8 +740,56 @@ def test_compare_et_al_and_subtitles():
         "- Hegselmann et al. (2002). [Opinion dynamics: Models](https://x.org). *J*."
     )
     problems, notes = cmr.compare(e, rec, "page")
-    assert problems == ["'et al.' but source has 2 authors: ['Hegselmann', 'Krause']"]
-    assert notes == ["subtitle differs; source: 'Opinion dynamics: a survey'"]
+    assert problems == [
+        "subtitle differs; source: 'Opinion dynamics: a survey'",
+        "'et al.' but source has 2 authors: ['Hegselmann', 'Krause']",
+    ]
+    assert notes == []
+
+
+def test_fabricated_subtitle_is_a_mismatch():
+    line = SWIDLER_LINE.replace(
+        "Symbols and strategies", "How people use culture to win elections"
+    )
+    (r,) = cmr.check(cmr.parse_entries(line), fake_get({"crossref": SWIDLER}))
+    assert r.problems == [
+        "subtitle differs; source: 'Culture in Action: Symbols and Strategies'"
+    ]
+    # Dropping the subtitle is fine; a source without one is only a note.
+    (r,) = cmr.check(
+        cmr.parse_entries(
+            line.replace(": How people use culture to win elections", "")
+        ),
+        fake_get({"crossref": SWIDLER}),
+    )
+    assert (r.kind, r.notes) == ("ok", ["source records only the first page (273)"])
+
+
+def test_editors_and_missing_authors():
+    eds = cmr.Record(title="T", authors=["Lehmann", "Ahn"], years={2018})
+    e = entry("- Lehmann and Ahn, eds. (2018). [T](https://x.org). Springer.")
+    assert cmr.compare(e, eds, "crossref") == (
+        [],
+        ["entry says eds.; source lists them as authors: ['Lehmann', 'Ahn']"],
+    )
+    nobody = crossref_json(title=["Culture in Action: Symbols and Strategies"])
+    (r,) = cmr.check(cmr.parse_entries(SWIDLER_LINE), fake_get({"crossref": nobody}))
+    assert (r.kind, r.unverified) == (
+        "unverified",
+        "source lists no authors (check them by hand)",
+    )
+    # A real disagreement still shows as a mismatch.
+    (r,) = cmr.check(
+        cmr.parse_entries(SWIDLER_LINE.replace("(1986)", "(1990)")),
+        fake_get(
+            {
+                "crossref": crossref_json(
+                    title=["Culture in Action"], issued={"date-parts": [[1986]]}
+                )
+            }
+        ),
+    )
+    assert (r.kind, r.problems) == ("mismatch", ["year 1990 vs source [1986]"])
 
 
 def test_compare_pages():
@@ -578,6 +802,14 @@ def test_compare_pages():
     ]:
         e = entry(f"- A (2000). [T](https://x.org). *J* 5, {pages}.")
         assert (cmr.compare(e, rec, "page")[0] == []) is ok, pages
+
+
+def test_abbreviated_page_ranges():
+    assert cmr.page_range("1489–501") == ("1489", "1501")
+    assert cmr.page_range("e2016") == ("e2016", "")
+    rec = cmr.Record(title="T", authors=["A"], years={2000}, pages="1489-1501")
+    e = entry("- A (2000). [T](https://x.org). *J* 5, 1489–501.")
+    assert cmr.compare(e, rec, "page") == ([], [])
 
 
 # --- Report, CLI, fetch --------------------------------------------------------
@@ -607,7 +839,7 @@ def test_report_and_exit_status(tmp_path, monkeypatch, capsys):
     assert cmr.main([str(path)]) == 0
     out = capsys.readouterr().out.splitlines()
     assert out == [
-        "unverified  L3 Hase et al. (2024) [page]: could not fetch: bot check at openreview.net (check by hand)",
+        "unverified  L3 Hase et al. (2024) [openreview]: could not fetch: bot check at openreview.net (check by hand)",
         "unlinked    L4 Gandhi et al. (2026): no link to check against",
         "",
         "4 entries: 2 match, 0 mismatch, 1 unverified, 1 unlinked; 2 with notes (--notes to show)",
@@ -685,3 +917,103 @@ def test_fetch_network_failure_raises_unverified(monkeypatch):
         Unverified, match="could not fetch https://proceedings.neurips.cc/x: timed out"
     ):
         cmr.fetch("https://proceedings.neurips.cc/x")
+
+
+# --- Parsing details and crash safety --------------------------------------------
+
+
+def test_year_after_venue_is_not_a_volume_and_pp_is_read():
+    neurips = entry(
+        "- Levy and Goldberg (2014). [Neural word embedding](https://x.org). *NeurIPS* 2014."
+    )
+    assert (neurips.venue, neurips.vol, neurips.pages) == ("NeurIPS", None, None)
+    pp = entry("- A (2000). [T](https://x.org). *J* 5, pp. 1–10.")
+    assert (pp.venue, pp.vol, pp.pages) == ("J", "5", "1–10")
+    p = entry("- A (2000). [T](https://x.org). *J* 5, p. 7.")
+    assert p.pages == "7"
+
+
+def test_link_after_the_citation():
+    e = entry("- A (2014). The title. *J* 5, 1. [PDF](https://doi.org/10.1/x).")
+    assert (e.title, e.url, e.venue, e.vol, e.pages) == (
+        "The title",
+        "https://doi.org/10.1/x",
+        "J",
+        "5",
+        "1",
+    )
+    book = entry(
+        "- B (1990). *A Book: Sub*. Press. [Publisher page](https://example.org/b)"
+    )
+    assert (book.title, book.url, book.book) == (
+        "A Book: Sub",
+        "https://example.org/b",
+        True,
+    )
+
+
+def test_old_style_arxiv_ids_drop_the_subject_class():
+    assert cmr.arxiv_id("https://arxiv.org/abs/math.GT/0309136") == "math/0309136"
+    assert cmr.arxiv_id("https://arxiv.org/abs/math/0309136v2") == "math/0309136"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<html>maintenance</html",  # not XML
+        ATOM.replace("2022-12-07T18:17:56Z", "unknown"),  # bad date
+    ],
+)
+def test_unreadable_arxiv_reply_does_not_crash(body):
+    (r,) = cmr.check(cmr.parse_entries(BURNS), fake_get({"export.arxiv.org": body}))
+    assert r.kind == "unverified" and r.unverified.startswith(
+        "unreadable arXiv response"
+    )
+
+
+@pytest.mark.parametrize(
+    "boom",
+    [
+        http.client.IncompleteRead(b"partial"),
+        TypeError("unexpected JSON shape"),
+        LookupError("unknown encoding: x-bogus"),
+    ],
+)
+def test_unexpected_errors_mark_one_entry_unverified(boom):
+    def get(url):
+        if "crossref" in url:
+            raise boom
+        return Page(url, 200, JMLR)
+
+    swidler, radovanovic = cmr.check(
+        cmr.parse_entries(md(SWIDLER_LINE, RADOVANOVIC)), get
+    )
+    assert swidler.kind == "unverified" and swidler.unverified.startswith(
+        "unreadable response"
+    )
+    assert radovanovic.kind == "ok"
+
+
+def test_crossref_unexpected_json_shape():
+    (r,) = cmr.check(
+        cmr.parse_entries(SWIDLER_LINE), fake_get({"crossref": '{"message": []}'})
+    )
+    assert r.kind == "unverified"
+
+
+def test_fetch_survives_incomplete_reads_and_bad_charsets(monkeypatch):
+    class Bad(FakeResponse):
+        def read(self, *a):
+            raise http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(
+        cmr.urllib.request, "urlopen", lambda req, timeout: Bad("u", "")
+    )
+    monkeypatch.setattr(cmr.time, "sleep", lambda s: None)
+    with pytest.raises(Unverified, match="IncompleteRead"):
+        cmr.fetch("https://api.crossref.org/works/x")
+
+    odd = FakeResponse("u", "café")
+    odd.headers["Content-Type"] = "text/html; charset=x-bogus"
+    monkeypatch.setattr(cmr.urllib.request, "urlopen", lambda req, timeout: odd)
+    assert cmr.fetch("https://example.org/") == Page("u", 200, "café")

@@ -12,19 +12,23 @@ Reads list items shaped like
     - Author et al. (Year). [Title](url). *Venue*.
     - Author and Author, eds. (Year). [Title](url). Publisher.
     - Author (Year). *Book Title: Subtitle*. Publisher.
+    - Author (Year). Title. *Venue* Vol, pp. pages. [PDF](url)
     - Author (Year). [Title](url). In ... Reprinted in *Venue* Vol, pages (Year).
 
-and looks each one up: doi.org links in Crossref, arxiv.org links in the arXiv API, other
-links in the page's citation_* or DC.* meta tags, unlinked *italic* titles (books) in
-OpenLibrary. Compares title, authors (editors for ", eds."), year, volume and pages.
+and looks each one up: DOI links (doi.org, a publisher's /doi/ path, JSTOR stable URLs) in
+Crossref, arxiv.org links in the arXiv API, openreview.net links in the OpenReview API,
+other links in the page's citation_* or DC.* meta tags, unlinked *italic* titles (books)
+in OpenLibrary. Compares title, authors (editors for ", eds."), year, volume and pages.
 
 Prints one line per entry that needs a look:
     mismatch    the source disagrees with the entry
     unverified  the source could not be read: network or HTTP error, a bot check (reported,
-                never worked around), no record, or a page without citation metadata
+                never worked around), no record, a page without citation metadata, or a
+                record without authors
     unlinked    no link and not a book, so nothing to check against
 With --notes, also prints accepted differences: the source records only the first page,
-the arXiv version is a year older than the venue, the link is to a later reprint, and so on.
+the arXiv version is a year older than the venue, the link is to a later reprint, the
+book's first edition is older, the source has no subtitle, and so on.
 "et al." should stand for three or more authors. Exit status 1 if any entry is a mismatch.
 """
 
@@ -32,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import json
 import re
 import sys
@@ -57,16 +62,32 @@ BOT_CHECK = re.compile(
     r"|checking your browser|are you a robot|captcha",
     re.IGNORECASE,
 )
+CITATION_META = re.compile(
+    r"<meta[^>]+(?:name|property)\s*=\s*[\"']?(?:citation_|dc\.)", re.IGNORECASE
+)
 
 ENTRY = re.compile(
     r"^\s*[-*] (?P<authors>.+?) \((?P<year>\d{4})[a-z]?\)\. (?P<rest>.+?)\s*$"
 )
-LINK = re.compile(r"^\[(?P<title>.+?)\]\((?P<url>[^)\s]+)\)(?P<tail>.*)$")
+# URLs may hold balanced parentheses: https://doi.org/10.1016/S0378-4371(02)01234-5
+LINK = re.compile(r"\[(?P<title>[^\]]+)\]\((?P<url>(?:[^()\s]|\([^()\s]*\))+)\)")
 BOOK = re.compile(r"^\*(?P<title>[^*]+)\*(?P<tail>.*)$")
 TAIL = re.compile(
-    r"\*(?P<venue>[^*]+)\*(?: (?P<vol>\d+)(?:\([^)]*\))?)?(?:, (?P<pages>[^.(]+?))?"
+    r"\*(?P<venue>[^*]+)\*(?: (?P<vol>\d+)(?:\([^)]*\))?)?"
+    r"(?:, (?:pp?\. ?)?(?P<pages>[^.(]+?))?"
     r"(?: \((?P<reprint>\d{4})\))?\.?\s*$"
 )
+DOI_IN_PATH = re.compile(
+    r"/(?:doi|article|chapter|book)(?:/(?:abs|full|pdf|epdf|book|reader))?"
+    r"/(?P<doi>10\.\d{4,9}/[^?#\s]+)",
+    re.IGNORECASE,
+)
+JSTOR = re.compile(r"jstor\.org/stable/(?:pdf/)?(?P<n>\d+)", re.IGNORECASE)
+OPENREVIEW = re.compile(
+    r"openreview\.net/(?:forum|pdf)\?(?:[^#]*&)?id=(?P<id>[\w-]+)", re.IGNORECASE
+)
+# Same job as extract_arxiv_id in skills/arxiv-metadata; copied on purpose, because
+# skills install independently and that script needs requests and exits on errors.
 ARXIV = re.compile(
     r"arxiv\.org/(?:abs|pdf)/(?P<id>[^?#\s]+?)(?:v\d+)?(?:\.pdf)?/?$", re.IGNORECASE
 )
@@ -102,15 +123,23 @@ def parse_entries(text: str) -> list[Entry]:
             continue
         e = Entry(n, m["authors"], int(m["year"]), "")
         rest = m["rest"]
-        if lm := LINK.match(rest):
-            e.title, e.url, tail = lm["title"], lm["url"], lm["tail"]
-        elif bm := BOOK.match(rest):
-            e.title, e.book, tail = bm["title"], True, ""
+        lm = LINK.search(rest)
+        if lm and lm.start() == 0:  # [Title](url)
+            e.title, e.url, tail = lm["title"], lm["url"], rest[lm.end() :]
         else:
-            e.title, tail = rest.split(". ")[0], ""
+            if lm:  # Title. ... [PDF](url)
+                e.url, rest = lm["url"], rest.replace(lm[0], "")
+            if bm := BOOK.match(rest):  # *Book Title*
+                e.title, e.book, tail = bm["title"], True, bm["tail"]
+            else:
+                e.title = rest.split(". ")[0].strip()
+                tail = rest[len(e.title) :]
+        tail = re.sub(r"[\s.]+$", ".", tail) if tail.strip() else ""
         if tm := TAIL.search(tail):
             e.venue, e.vol, e.pages = tm["venue"], tm["vol"], tm["pages"]
             e.reprint = int(tm["reprint"]) if tm["reprint"] else None
+            if e.vol and len(e.vol) == 4 and abs(int(e.vol) - e.year) <= 1:
+                e.vol = None  # "*NeurIPS* 2014." gives a year, not a volume
         entries.append(e)
     return entries
 
@@ -161,6 +190,15 @@ def same_name(a: str, b: str) -> bool:
     return bool(x and y) and (x[-1] == y[-1] or set(x) <= set(y) or set(y) <= set(x))
 
 
+def page_range(p: str) -> tuple[str, str]:
+    """('1489', '1501') from '1489–501'; ('357', '') from '357'."""
+    first, _, last = re.sub(r"[–—]", "-", p).lower().partition("-")
+    first, last = first.strip(), last.strip()
+    if first.isdigit() and last.isdigit() and len(last) < len(first):
+        last = first[: len(first) - len(last)] + last
+    return first, last
+
+
 # --- Source records ----------------------------------------------------------
 
 
@@ -173,6 +211,7 @@ class Record:
     vol: str | None = None
     pages: str | None = None
     article_id: bool = False  # `pages` is an article ID equal to the DOI suffix
+    editions: set[int] = field(default_factory=set)  # books: years of any edition
 
 
 class Unverified(Exception):
@@ -187,15 +226,22 @@ class Page:
 
 
 def is_bot_check(page: Page) -> bool:
+    if '"ChallengeRequiredError"' in page.text[:1000]:  # OpenReview's API
+        return True
+    if urllib.parse.urlsplit(page.url).path.startswith("/challenge"):
+        return True
+    if CITATION_META.search(page.text):  # a paper titled "CAPTCHA: ..."
+        return False
     t = re.search(r"<title[^>]*>(.*?)</title>", page.text, re.DOTALL | re.IGNORECASE)
-    title = html.unescape(t.group(1)) if t else ""
-    path = urllib.parse.urlsplit(page.url).path
-    return bool(BOT_CHECK.search(title)) or path.startswith("/challenge")
+    return bool(t and BOT_CHECK.search(html.unescape(t.group(1))))
 
 
 def _decode(r) -> str:
-    charset = r.headers.get_content_charset() or "utf-8"
-    return r.read().decode(charset, "replace")
+    data = r.read()
+    try:
+        return data.decode(r.headers.get_content_charset() or "utf-8", "replace")
+    except LookupError:  # unknown charset name
+        return data.decode("utf-8", "replace")
 
 
 _host_locks: dict[str, threading.Lock] = {}
@@ -223,9 +269,9 @@ def fetch(url: str, tries: int = 4) -> Page:
                     return page
                 after = (e.headers.get("Retry-After") or "").strip()
                 wait = min(int(after), 30) if after.isdigit() else wait
-            except (urllib.error.URLError, OSError) as e:
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
                 if i == tries - 1:
-                    reason = getattr(e, "reason", None) or e
+                    reason = getattr(e, "reason", None) or repr(e)
                     raise Unverified(f"could not fetch {url}: {reason}") from None
             time.sleep(wait)
     raise AssertionError("unreachable")
@@ -318,16 +364,47 @@ def page_record(text: str) -> Record:
     )
 
 
-def arxiv_id(url: str) -> str | None:
-    if m := ARXIV.search(url):
-        return m["id"]
-    if "doi.org/" in url and (m := ARXIV_DOI.match(doi_of(url))):
-        return m["id"]
+def openreview_record(note: dict) -> Record:
+    content = note.get("content") or {}
+
+    def value(key):  # API 2 wraps every field as {"value": ...}; API 1 does not
+        v = content.get(key)
+        return v.get("value") if isinstance(v, dict) else v
+
+    stamps = (note.get(k) for k in ("pdate", "cdate"))
+    return Record(
+        title=value("title") or "",
+        authors=[family(a) for a in value("authors") or []],
+        years={time.gmtime(t / 1000).tm_year for t in stamps if t},
+    )
+
+
+def openreview(forum: str, get) -> Record:
+    """The forum page sits behind a bot check; the public API serves the same note."""
+    for api in ("https://api2.openreview.net", "https://api.openreview.net"):
+        notes = json.loads(text_of(get(f"{api}/notes?id={forum}"))).get("notes")
+        if notes:
+            return openreview_record(notes[0])
+    raise Unverified(f"no OpenReview record for {forum}")
+
+
+def doi_in(url: str) -> str | None:
+    """The DOI a link names: doi.org, a publisher's /doi/ path, or a JSTOR stable URL."""
+    if "doi.org/" in url:
+        return urllib.parse.unquote(url.split("doi.org/", 1)[1])
+    if m := DOI_IN_PATH.search(urllib.parse.urlsplit(url).path):
+        return urllib.parse.unquote(m["doi"]).rstrip("/")
+    if m := JSTOR.search(url):
+        return f"10.2307/{m['n']}"
     return None
 
 
-def doi_of(url: str) -> str:
-    return urllib.parse.unquote(url.split("doi.org/", 1)[1])
+def arxiv_id(url: str) -> str | None:
+    m = ARXIV.search(url) or ARXIV_DOI.match(doi_in(url) or "")
+    if not m:
+        return None
+    # The API finds old-style IDs only without the subject class: math.GT/0309136.
+    return re.sub(r"^([a-z-]+)\.[A-Za-z-]+/", r"\1/", m["id"])
 
 
 def arxiv_records(xml: str) -> dict[str, Record]:
@@ -361,13 +438,16 @@ def arxiv(ids: list[str], get) -> dict[str, Record | str]:
             )
         except Unverified as e:
             recs = dict.fromkeys(chunk, str(e))
+        except Exception as e:  # noqa: BLE001  a maintenance page, truncated XML, ...
+            recs = dict.fromkeys(chunk, f"unreadable arXiv response: {e!r}")
         for a in chunk:
             out[a] = recs.get(a) or f"no arXiv record for {a}"
     return out
 
 
 def openlibrary_record(docs: list[dict], e: Entry) -> Record | None:
-    """Pick the works matching the title and first author; accept any edition's year."""
+    """Pick the works matching the title and first author. The year is the earliest
+    first-publication year among them; later edition years are kept for a note."""
     ours = named_authors(e.authors)[0]
 
     def full(d):
@@ -390,13 +470,13 @@ def openlibrary_record(docs: list[dict], e: Entry) -> Record | None:
     if not hits:
         return None
     best = max(hits, key=lambda d: (n_matched(d), sim(e.title, full(d))))
-    years = set()
-    for d in hits:
-        years |= set(d.get("publish_year") or []) | {d.get("first_publish_year")}
+    firsts = [d["first_publish_year"] for d in hits if d.get("first_publish_year")]
+    editions = {y for d in hits for y in d.get("publish_year") or []} | set(firsts)
     return Record(
         title=full(best),
         authors=[family(a) for a in best.get("author_name", [])],
-        years={y for y in years if y},
+        years={min(firsts)} if firsts else editions,
+        editions=editions,
     )
 
 
@@ -439,23 +519,27 @@ def compare(e: Entry, rec: Record, source: str) -> tuple[list[str], list[str]]:
     problems: list[str] = []
     notes: list[str] = []
 
-    # Title
+    # Title. An entry may drop the subtitle; a source may lack one (OpenLibrary).
     s = max(sim(e.title, rec.title), sim(e.title, main_title(rec.title)))
     if s < 0.9:
         if sim(main_title(e.title), main_title(rec.title)) < 0.9:
             problems.append(f"title {s:.2f} similar; source: {rec.title!r}")
-        elif ": " in rec.title:  # a source without any subtitle is common (OpenLibrary)
-            notes.append(f"subtitle differs; source: {rec.title!r}")
+        elif ": " in rec.title:
+            problems.append(f"subtitle differs; source: {rec.title!r}")
+        else:
+            notes.append(f"source has no subtitle: {rec.title!r}")
 
     # Authors or editors
     ours, etal, eds = named_authors(e.authors)
     theirs = rec.editors if eds and rec.editors else rec.authors
+    if eds and not rec.editors and rec.authors:
+        notes.append(f"entry says eds.; source lists them as authors: {rec.authors}")
     if not theirs and rec.editors:
         problems.append(
             f"source lists editors, not authors: {rec.editors} (add ', eds.')"
         )
     elif not theirs:
-        problems.append("no author list in source")
+        notes.append("source lists no authors")
     elif not same_name(ours[0], theirs[0]):
         problems.append(f"first author {ours[0]!r} vs source {theirs[0]!r}")
     elif etal:
@@ -477,6 +561,9 @@ def compare(e: Entry, rec: Record, source: str) -> tuple[list[str], list[str]]:
             notes.append(f"link is to the {e.reprint} reprint of the {e.year} original")
         elif source == "arxiv" and later and e.year - 1 in rec.years:
             notes.append(f"arXiv version is from {e.year - 1}, {e.venue} {e.year}")
+        elif e.year in rec.editions:
+            first = min(rec.years)
+            notes.append(f"{e.year} is a later edition; first published {first}")
         else:
             problems.append(f"year {e.year} vs source {sorted(rec.years)}")
 
@@ -484,11 +571,8 @@ def compare(e: Entry, rec: Record, source: str) -> tuple[list[str], list[str]]:
     if e.vol and rec.vol and e.vol.lstrip("0") != str(rec.vol).lstrip("0"):
         problems.append(f"volume {e.vol} vs source {rec.vol}")
     if e.pages and rec.pages and not rec.article_id:
-        a = e.pages.replace("–", "-").replace("—", "-").lower().strip()
-        b = str(rec.pages).replace("–", "-").lower().strip()
-        a1, _, _ = a.partition("-")
-        b1, _, b2 = b.partition("-")
-        if a in (b, b1) or (b1 == b2 and a == b1):
+        (a1, a2), (b1, b2) = page_range(e.pages), page_range(str(rec.pages))
+        if a1 == b1 and (a2 == b2 or not a2):
             pass
         elif a1 == b1 and not b2:
             notes.append(f"source records only the first page ({rec.pages})")
@@ -502,7 +586,9 @@ def source_of(e: Entry) -> str:
         return "openlibrary" if e.book else "none"
     if arxiv_id(e.url):
         return "arxiv"
-    return "crossref" if "doi.org/" in e.url else "page"
+    if doi_in(e.url):
+        return "crossref"
+    return "openreview" if OPENREVIEW.search(e.url) else "page"
 
 
 def check(entries: list[Entry], get=None, workers: int = 4) -> list[Result]:
@@ -519,7 +605,10 @@ def check(entries: list[Entry], get=None, workers: int = 4) -> list[Result]:
                 raise Unverified(rec)
             return rec
         if source == "crossref":
-            return crossref(doi_of(url), get)
+            return crossref(doi_in(url) or "", get)
+        if source == "openreview":
+            m = OPENREVIEW.search(url)
+            return openreview(m["id"] if m else "", get)
         if source == "page":
             return page_record(text_of(get(url)))
         return openlibrary(e, get)
@@ -532,9 +621,13 @@ def check(entries: list[Entry], get=None, workers: int = 4) -> list[Result]:
             rec = lookup(e, source)
         except Unverified as x:
             return Result(e, source, unverified=str(x))
-        except (ValueError, KeyError, ET.ParseError) as x:  # malformed response
+        except Exception as x:  # noqa: BLE001  malformed or unexpected response
             return Result(e, source, unverified=f"unreadable response: {x!r}")
-        return Result(e, source, *compare(e, rec, source))
+        problems, notes = compare(e, rec, source)
+        if not (rec.authors or rec.editors or problems):
+            why = "source lists no authors (check them by hand)"
+            return Result(e, source, notes=notes, unverified=why)
+        return Result(e, source, problems, notes)
 
     with ThreadPoolExecutor(workers) as ex:
         return list(ex.map(one, entries))

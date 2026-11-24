@@ -37,14 +37,14 @@ For a syllabus or reading list in Markdown with entries like `- Author, Author a
 uv run <skill-directory>/scripts/check_md_refs.py <FILE.md>
 ```
 
-It looks up doi.org links in Crossref, arxiv.org links in the arXiv API, other links in the page's `citation_*` or Dublin Core meta tags, and unlinked italic titles (books) in OpenLibrary. It then compares title, authors (editors for `, eds.` entries), year, volume, and pages. `--help` lists the entry shapes it reads; other list items are skipped, so compare the entry count in the summary with the list.
+It looks up DOI links in Crossref (doi.org, a publisher's `/doi/` path, or a JSTOR stable URL), arxiv.org links in the arXiv API, openreview.net links in the OpenReview API, other links in the page's `citation_*` or Dublin Core meta tags, and unlinked italic titles (books) in OpenLibrary. It then compares title, authors (editors for `, eds.` entries), year, volume, and pages. `--help` lists the entry shapes it reads; other list items are skipped, so compare the entry count in the summary with the list.
 
 The report lists only the entries that need a look:
 
-- `mismatch`: the source disagrees with the entry. Open the source and fix the entry. Any mismatch makes the exit status 1.
-- `unverified`: the source could not be read. Causes are a network or HTTP error, no record, a page without citation metadata, or a bot check (OpenReview, DBLP). Check these by hand or ask the user to; never try to get past a bot check.
+- `mismatch`: the source disagrees with the entry, including a different subtitle. Open the source and fix the entry. Any mismatch makes the exit status 1.
+- `unverified`: the source could not be read. Causes are a network or HTTP error, no record, a page without citation metadata, a record without authors, or a bot check (DBLP, Cloudflare, and on some networks the OpenReview API). Check these by hand or ask the user to; never try to get past a bot check.
 - `unlinked`: no link and not a book, so there is nothing to compare. Suggest a link where one exists.
 
-`--notes` adds the differences it accepts: a source that records only the first page (JSTOR), an arXiv version one year older than the conference version, a link to a later reprint, or a different subtitle. Summarize the counts, list every entry the report names, and edit the list only when the user asks.
+`--notes` adds the differences it accepts: a source that records only the first page (JSTOR), an arXiv version one year older than the conference version, a link to a later reprint, a later edition of a book, or a source without a subtitle. Summarize the counts, list every entry the report names, and edit the list only when the user asks.
 
 Tests use canned responses and no network: `uv run --with pytest pytest skills/check-refs/scripts`.

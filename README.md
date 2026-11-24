@@ -72,7 +72,7 @@ Queries the [OpenAlex](https://openalex.org) API for literature searches, citati
 
 #### `check-refs`
 
-Verifies that every citation in a LaTeX paper exists in academic databases, flags suspicious entries, and suggests missing DOIs/URLs. Uses [bibsleuth](https://github.com/yy/bibsleuth). Can run standalone or as part of `presubmit-checks`. For a syllabus or reading list in Markdown, a bundled script checks each entry against Crossref, arXiv, the linked page's citation metadata, or OpenLibrary, and reports mismatches, sources it could not read (including bot checks), and entries without a link.
+Verifies that every citation in a LaTeX paper exists in academic databases, flags suspicious entries, and suggests missing DOIs/URLs. Uses [bibsleuth](https://github.com/yy/bibsleuth). Can run standalone or as part of `presubmit-checks`. For a syllabus or reading list in Markdown, a bundled script checks each entry against Crossref, arXiv, OpenReview, the linked page's citation metadata, or OpenLibrary, and reports mismatches, sources it could not read (including bot checks), and entries without a link.
 
 #### `latex-cleanup`
 
