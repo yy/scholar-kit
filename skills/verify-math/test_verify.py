@@ -16,7 +16,14 @@ from verify import (
     simp,
     solve_expr,
     _make_local_dict,
+    limit_expr,
+    main,
+    numeric_check,
+    parse_argv,
+    series_expr,
 )
+
+POS_X = {"x": {"positive": True}}
 
 
 class TestSafeSympify:
@@ -237,6 +244,144 @@ class TestReservedSymbolsComprehensive:
         check_equal("E*x + I*y", "x*E + y*I")
         captured = capsys.readouterr()
         assert "✓" in captured.out
+
+
+class TestNumericFallback:
+    """When simplify can't reduce the difference, eq samples random points."""
+
+    def test_true_identity_simplify_misses(self, capsys):
+        """SymPy can't simplify this, but it holds: report ≈, not ✗."""
+        check_equal("cos(x)**6 + sin(x)**6", "1 - 3*sin(x)**2*cos(x)**2")
+        out = capsys.readouterr().out
+        assert out.startswith("≈")
+        assert "Not a symbolic proof" in out
+        assert "x sampled as reals" in out
+
+    def test_counterexample_reported(self, capsys):
+        """atan(x) + atan(1/x) = pi/2 fails for negative x."""
+        check_equal("atan(x) + atan(1/x)", "pi/2")
+        out = capsys.readouterr().out
+        assert out.startswith("✗")
+        assert "Counterexample: x=-" in out
+
+    def test_assumption_rescues_identity(self, capsys):
+        """With x > 0 the same identity agrees numerically."""
+        check_equal("atan(x) + atan(1/x)", "pi/2", POS_X)
+        out = capsys.readouterr().out
+        assert out.startswith("≈")
+        assert "assuming x positive" in out
+        assert "sampled as reals" not in out
+
+    def test_undefined_functions_inconclusive(self, capsys):
+        check_equal("f(x)", "g(x)")
+        assert capsys.readouterr().out.startswith("?")
+
+    def test_numeric_check_finds_mismatch(self):
+        x = Symbol("x")
+        tried, counterexample = numeric_check(x**2, x**3)
+        assert tried == 1 and counterexample is not None
+
+    def test_numeric_check_is_deterministic(self):
+        x = Symbol("x")
+        assert numeric_check(x, -x) == numeric_check(x, -x)
+
+
+class TestAssumptions:
+    """Assumption flags change symbols consistently across commands."""
+
+    def test_sqrt_square_needs_positive(self, capsys):
+        check_equal("sqrt(x**2)", "x")
+        assert capsys.readouterr().out.startswith("✗")
+        check_equal("sqrt(x**2)", "x", POS_X)
+        assert capsys.readouterr().out.startswith("✓")
+
+    def test_derivative_uses_assumed_symbol(self, capsys):
+        """The differentiation variable must be the same Symbol as in EXPR."""
+        derive("x**2", "x", POS_X)
+        assert "2*x" in capsys.readouterr().out
+
+    def test_assumption_on_reserved_symbol(self):
+        result = safe_sympify("sqrt(E**2)", {"E": {"positive": True}})
+        assert result == Symbol("E", positive=True)
+
+    def test_combined_assumptions(self):
+        local = _make_local_dict("n", {"n": {"integer": True, "positive": True}})
+        assert local["n"].is_integer and local["n"].is_positive
+
+
+class TestParseArgv:
+    def test_flags_anywhere(self):
+        assumptions, args = parse_argv(
+            ["--positive", "x,y", "eq", "a", "b", "--real", "z"]
+        )
+        assert args == ["eq", "a", "b"]
+        assert assumptions == {
+            "x": {"positive": True},
+            "y": {"positive": True},
+            "z": {"real": True},
+        }
+
+    def test_equals_form_and_merge(self):
+        assumptions, _ = parse_argv(["diff", "x**n", "--positive=n", "--integer=n"])
+        assert assumptions == {"n": {"positive": True, "integer": True}}
+
+    def test_leading_minus_stays_positional(self):
+        """Expressions like -x and points like -oo are not options."""
+        _, args = parse_argv(["limit", "-x", "x", "-oo"])
+        assert args == ["limit", "-x", "x", "-oo"]
+
+    def test_missing_names(self):
+        with pytest.raises(SystemExit):
+            parse_argv(["eq", "a", "b", "--positive"])
+
+
+class TestLimit:
+    def test_removable_singularity(self, capsys):
+        limit_expr("sin(x)/x", "x", "0")
+        assert capsys.readouterr().out.strip().endswith("= 1")
+
+    def test_at_infinity(self, capsys):
+        limit_expr("(1 + 1/n)**n", "n", "oo")
+        assert capsys.readouterr().out.strip().endswith("= E")
+
+    def test_negative_infinity(self, capsys):
+        limit_expr("exp(x)", "x", "-oo")
+        assert capsys.readouterr().out.strip().endswith("= 0")
+
+    def test_one_sided(self, capsys):
+        limit_expr("1/x", "x", "0", "-")
+        out = capsys.readouterr().out
+        assert "x→0-" in out and out.strip().endswith("= -oo")
+
+
+class TestSeries:
+    def test_default_maclaurin(self, capsys):
+        series_expr("exp(x)")
+        out = capsys.readouterr().out
+        assert "x**2/2" in out and "O(x**6)" in out
+
+    def test_order(self, capsys):
+        series_expr("sin(x)", "x", "0", "4")
+        assert "O(x**4)" in capsys.readouterr().out
+
+    def test_asymptotic(self, capsys):
+        series_expr("1/(x + 1)", "x", "oo", "3")
+        out = capsys.readouterr().out
+        assert "1/x" in out and "-1/x**2" in out
+
+
+class TestMain:
+    def test_dispatch_with_assumptions(self, capsys):
+        assert main(["eq", "sqrt(x**2)", "x", "--positive", "x"]) == 0
+        assert capsys.readouterr().out.startswith("✓")
+
+    def test_wrong_arg_count(self, capsys):
+        assert main(["eq", "x"]) == 1
+        assert "eq takes 2 arguments" in capsys.readouterr().out
+
+    def test_unknown_command(self, capsys):
+        assert main(["foo", "x"]) == 1
+        assert "Unknown command: foo" in capsys.readouterr().out
 
 
 if __name__ == "__main__":

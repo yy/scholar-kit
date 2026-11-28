@@ -80,7 +80,7 @@ Systematic review of LaTeX documents for common issues: style consistency, typog
 
 #### `verify-math`
 
-Step-by-step verification of mathematical derivations using SymPy. Each derivation step is validated programmatically — useful for catching algebra and calculus errors in proofs and equations.
+Step-by-step verification of mathematical derivations using SymPy. Each derivation step is validated programmatically — useful for catching algebra and calculus errors in proofs and equations. Checks equalities, derivatives, integrals, solutions, limits, and series expansions under optional symbol assumptions (`--positive x`). When SymPy cannot simplify an equality, it spot-checks both sides at random points and reports a counterexample or numeric agreement.
 
 #### `critique-figures`
 
